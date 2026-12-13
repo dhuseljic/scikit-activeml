@@ -216,7 +216,8 @@ Methods based on features and label availability
 
 :class:`~skactiveml.pool.ParallelUtilityEstimationWrapper` and
 :class:`~skactiveml.pool.SubSamplingWrapper` inherit multi-label support from
-the strategy they wrap.
+the strategy they wrap. :class:`~skactiveml.pool.Refine` supports multi-label
+classification if all strategies of its ensemble support it.
 
 Of the stream strategies, only :class:`~skactiveml.stream.StreamRandomSampling`
 and :class:`~skactiveml.stream.PeriodicSampling` support multi-label

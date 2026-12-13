@@ -16,6 +16,11 @@ def _instantiate(strategy):
         if name == "query_strategy":
             # Wrappers delegate their capabilities to the wrapped strategy.
             init_params[name] = RandomSampling()
+        elif name == "query_strategies":
+            # Ensembles support the capabilities of all their strategies.
+            init_params[name] = [RandomSampling()]
+        elif name == "final_strategy":
+            init_params[name] = RandomSampling()
         elif parameter.default is inspect.Parameter.empty:
             init_params[name] = None
     return strategy(**init_params)

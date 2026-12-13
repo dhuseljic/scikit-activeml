@@ -1,0 +1,270 @@
+import unittest
+from copy import deepcopy
+
+import numpy as np
+from sklearn.datasets import load_breast_cancer
+from sklearn.multioutput import MultiOutputClassifier
+from sklearn.naive_bayes import GaussianNB
+from sklearn.preprocessing import StandardScaler
+
+from skactiveml.classifier import ParzenWindowClassifier, SklearnClassifier
+from skactiveml.pool import (
+    CoreSet,
+    GreedySamplingTarget,
+    RandomSampling,
+    Refine,
+    UncertaintySampling,
+)
+from skactiveml.tests.template_query_strategy import (
+    TemplateSingleAnnotatorPoolQueryStrategy,
+)
+from skactiveml.utils import MISSING_LABEL, unlabeled_indices
+
+
+class DummyNonQueryStrategy:
+    def query(self, **kwargs):
+        pass
+
+
+class TestRefine(TemplateSingleAnnotatorPoolQueryStrategy, unittest.TestCase):
+    def setUp(self):
+        X, y = load_breast_cancer(return_X_y=True)
+        X = StandardScaler().fit_transform(X)[:60]
+        y = y[:60].astype(float)
+        y[10:] = MISSING_LABEL
+        self.X, self.y = X, y
+        self.clf = ParzenWindowClassifier(
+            classes=[0, 1], missing_label=MISSING_LABEL, random_state=0
+        )
+        query_default_params_clf = {
+            "X": X,
+            "y": y,
+            "clf": self.clf,
+            "fit_clf": True,
+        }
+        init_default_params = {
+            "query_strategies": [
+                RandomSampling(random_state=0),
+                UncertaintySampling(random_state=0),
+            ],
+            "final_strategy": UncertaintySampling(random_state=0),
+            "n_rounds": 2,
+            "n_batches": 2,
+            "subsample_ratio": 0.5,
+            "random_state": 0,
+            "missing_label": MISSING_LABEL,
+        }
+        init_default_params_multilabel = {
+            "query_strategies": [
+                RandomSampling(random_state=0, target_type="multi-label"),
+                CoreSet(random_state=0, target_type="multi-label"),
+                UncertaintySampling(random_state=0),
+            ],
+            "final_strategy": UncertaintySampling(random_state=0),
+        }
+        y_multilabel = np.full((20, 2), MISSING_LABEL, dtype=float)
+        y_multilabel[:2] = [[0.0, 1.0], [1.0, 0.0]]
+        query_default_params_clf_multilabel = {
+            "X": X[:20],
+            "y": y_multilabel,
+            "clf": SklearnClassifier(
+                MultiOutputClassifier(GaussianNB()),
+                classes=[[0, 1], [0, 1]],
+                missing_label=MISSING_LABEL,
+                random_state=0,
+            ),
+        }
+        super().setUp(
+            qs_class=Refine,
+            init_default_params=init_default_params,
+            init_default_params_multilabel=init_default_params_multilabel,
+            query_default_params_clf=query_default_params_clf,
+            query_default_params_clf_multilabel=(
+                query_default_params_clf_multilabel
+            ),
+        )
+
+    def test_init_param_query_strategies(self, test_cases=None):
+        test_cases = [] if test_cases is None else test_cases
+        test_cases += [
+            (None, TypeError),
+            ([], TypeError),
+            (RandomSampling(), TypeError),
+            ([DummyNonQueryStrategy()], TypeError),
+            ([RandomSampling(missing_label=-1)], None),
+            ([RandomSampling(), CoreSet()], None),
+        ]
+        self._test_param("init", "query_strategies", test_cases)
+
+    def test_init_param_final_strategy(self, test_cases=None):
+        test_cases = [] if test_cases is None else test_cases
+        test_cases += [
+            (None, TypeError),
+            (DummyNonQueryStrategy(), TypeError),
+            (UncertaintySampling(missing_label=-1), None),
+            (RandomSampling(), None),
+        ]
+        self._test_param("init", "final_strategy", test_cases)
+
+    def test_init_param_n_rounds(self, test_cases=None):
+        test_cases = [] if test_cases is None else test_cases
+        test_cases += [(-1, ValueError), (1.0, TypeError), (0, None)]
+        self._test_param("init", "n_rounds", test_cases)
+
+    def test_init_param_n_batches(self, test_cases=None):
+        test_cases = [] if test_cases is None else test_cases
+        test_cases += [(0, ValueError), (1.0, TypeError), (1, None)]
+        self._test_param("init", "n_batches", test_cases)
+
+    def test_init_param_subsample_ratio(self, test_cases=None):
+        test_cases = [] if test_cases is None else test_cases
+        test_cases += [
+            (0.0, ValueError),
+            (1.1, ValueError),
+            (1, TypeError),
+            ("0.5", TypeError),
+            (1.0, None),
+        ]
+        self._test_param("init", "subsample_ratio", test_cases)
+
+    def test_init_param_max_subsample_size(self, test_cases=None):
+        test_cases = [] if test_cases is None else test_cases
+        test_cases += [(0, ValueError), (1.0, TypeError), (5, None)]
+        self._test_param("init", "max_subsample_size", test_cases)
+
+    def test_init_param_filter_batch_size(self, test_cases=None):
+        test_cases = [] if test_cases is None else test_cases
+        test_cases += [(0, ValueError), (1.0, TypeError), (3, None)]
+        self._test_param("init", "filter_batch_size", test_cases)
+
+    def test_query_param_clf(self, test_cases=None):
+        test_cases = [] if test_cases is None else test_cases
+        test_cases += [
+            (
+                ParzenWindowClassifier(classes=[0, 1], missing_label=-1),
+                ValueError,
+            ),
+            (ParzenWindowClassifier(classes=[0, 1]), None),
+        ]
+        super().test_query_param_clf(test_cases=test_cases)
+
+        # Without a classifier, only estimator-free strategies can be used.
+        init_params = deepcopy(self.init_default_params)
+        init_params["query_strategies"] = [RandomSampling(), CoreSet()]
+        init_params["final_strategy"] = CoreSet()
+        qs = Refine(**init_params)
+        query_indices = qs.query(X=self.X, y=self.y, clf=None, batch_size=2)
+        self.assertEqual(query_indices.shape, (2,))
+
+    def test_target_capabilities(self):
+        self.assertEqual(Refine()._target_capabilities, frozenset())
+        qs = Refine(**self.init_default_params)
+        self.assertEqual(
+            qs._target_capabilities,
+            RandomSampling()._target_capabilities
+            & UncertaintySampling()._target_capabilities,
+        )
+        # Regression is dropped since `UncertaintySampling` does not support
+        # it, although `GreedySamplingTarget` does.
+        qs = Refine(
+            query_strategies=[GreedySamplingTarget()],
+            final_strategy=UncertaintySampling(),
+        )
+        self.assertNotIn(
+            ("regression", "single-output", "single-annotator"),
+            qs._target_capabilities,
+        )
+
+    def test_query(self):
+        query_params = deepcopy(self.query_default_params_clf)
+        unlbld = unlabeled_indices(self.y)
+        batch_size = 3
+
+        # Without filtering, REFINE reduces to its final strategy.
+        init_params = deepcopy(self.init_default_params)
+        init_params["n_rounds"] = 0
+        qs = Refine(**init_params)
+        query_indices, utilities = qs.query(
+            **query_params, batch_size=batch_size, return_utilities=True
+        )
+        _, expected_utilities = UncertaintySampling().query(
+            **query_params, batch_size=batch_size, return_utilities=True
+        )
+        # Ties are broken randomly, so compare the utilities before the
+        # first selection.
+        np.testing.assert_allclose(utilities[0], expected_utilities[0])
+        for b, idx in enumerate(query_indices):
+            self.assertEqual(utilities[b, idx], np.nanmax(utilities[b]))
+        self.assertEqual(qs.pool_sizes_, [len(unlbld)])
+        np.testing.assert_array_equal(qs.refined_candidates_, unlbld)
+
+        # Filtering shrinks the candidates monotonically, keeps at least
+        # `batch_size` of them, and selects from the refined candidates.
+        qs = Refine(**self.init_default_params)
+        query_indices, utilities = qs.query(
+            **query_params, batch_size=batch_size, return_utilities=True
+        )
+        self.assertEqual(len(qs.pool_sizes_), 3)
+        self.assertEqual(qs.pool_sizes_[0], len(unlbld))
+        self.assertTrue(np.all(np.diff(qs.pool_sizes_) <= 0))
+        self.assertGreaterEqual(qs.pool_sizes_[-1], batch_size)
+        refined = qs.refined_candidates_
+        self.assertEqual(len(refined), qs.pool_sizes_[-1])
+        self.assertTrue(np.isin(refined, unlbld).all())
+        self.assertTrue(np.isin(query_indices, refined).all())
+        filtered_out = np.setdiff1d(unlbld, refined)
+        self.assertTrue(np.isneginf(utilities[:, filtered_out]).all())
+        self.assertTrue(np.isfinite(utilities[0, refined]).all())
+        self.assertTrue(np.isnan(utilities[:, np.isfinite(self.y)]).all())
+
+        # Each round can keep at most `n_strategies * n_batches *
+        # filter_batch_size` candidates.
+        init_params = deepcopy(self.init_default_params)
+        init_params["filter_batch_size"] = 4
+        init_params["n_rounds"] = 1
+        qs = Refine(**init_params)
+        qs.query(**query_params, batch_size=1)
+        self.assertLessEqual(qs.pool_sizes_[1], 2 * 2 * 4)
+
+        # `max_subsample_size` caps the subsamples, so each batch of a
+        # single random strategy comes from `max_subsample_size` candidates.
+        init_params = deepcopy(self.init_default_params)
+        init_params["query_strategies"] = [RandomSampling()]
+        init_params["max_subsample_size"] = 2
+        init_params["n_batches"] = 1
+        init_params["n_rounds"] = 1
+        init_params["filter_batch_size"] = 5
+        qs = Refine(**init_params)
+        qs.query(**query_params, batch_size=1)
+        self.assertEqual(qs.pool_sizes_, [len(unlbld), 2])
+
+        # A round leaving fewer than `batch_size` candidates stops the
+        # filtering and keeps the candidates of the previous round.
+        init_params = deepcopy(self.init_default_params)
+        init_params["query_strategies"] = [RandomSampling()]
+        init_params["n_batches"] = 1
+        init_params["filter_batch_size"] = 1
+        qs = Refine(**init_params)
+        query_indices = qs.query(**query_params, batch_size=batch_size)
+        self.assertEqual(qs.pool_sizes_, [len(unlbld)])
+        self.assertEqual(len(np.unique(query_indices)), batch_size)
+
+        # The classifier is fitted once with the sample weights.
+        query_params["sample_weight"] = np.ones(len(self.y))
+        qs = Refine(**self.init_default_params)
+        query_indices = qs.query(**query_params, batch_size=batch_size)
+        self.assertEqual(query_indices.shape, (batch_size,))
+
+    def test_query_multilabel(self):
+        query_params = deepcopy(self.query_default_params_clf_multilabel)
+        qs = Refine(**self._multilabel_init_params())
+        query_indices, utilities = qs.query(
+            **query_params, batch_size=2, return_utilities=True
+        )
+        unlbld = unlabeled_indices(
+            query_params["y"], target_type="multi-label"
+        )
+        self.assertEqual(query_indices.shape, (2,))
+        self.assertTrue(np.isin(query_indices, qs.refined_candidates_).all())
+        self.assertTrue(np.isin(qs.refined_candidates_, unlbld).all())
+        self.assertEqual(utilities.shape, (2, len(query_params["X"])))

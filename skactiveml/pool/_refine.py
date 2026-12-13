@@ -1,0 +1,309 @@
+"""REFINE: progressive filtering with an ensemble of query strategies."""
+
+import numpy as np
+from sklearn import clone
+
+from ..base import SingleAnnotatorPoolQueryStrategy, SkactivemlClassifier
+from ..utils import (
+    MISSING_LABEL,
+    call_func,
+    check_equal_missing_label,
+    check_scalar,
+    check_type,
+)
+
+
+class Refine(SingleAnnotatorPoolQueryStrategy):
+    """REFINE
+
+    This class implements REFINE [1]_, an ensemble strategy with two stages.
+    First, progressive filtering refines the candidates over `n_rounds`
+    rounds. In each round, each strategy in `query_strategies` selects
+    `n_batches` batches, each from a random subsample of the current
+    candidates with a size of `subsample_ratio` times their number. The
+    union of all selected samples forms the candidates of the next round.
+    Second, `final_strategy` selects the batch from the refined candidates.
+    The paper uses a coverage-based strategy, such as
+    :class:`~skactiveml.pool.UHerding`, for this stage.
+
+    REFINE uses clones of its strategies with its own `missing_label` and
+    with seeds drawn from its `random_state`. It supports the target
+    combinations that all its strategies support. Each row of a
+    two-dimensional `y` is one sample, so it must be either fully labeled or
+    fully unlabeled.
+
+    Parameters
+    ----------
+    query_strategies : list of skactiveml.base.SingleAnnotatorPoolQueryStrategy
+        The strategies used for progressive filtering.
+    final_strategy : skactiveml.base.SingleAnnotatorPoolQueryStrategy
+        The strategy selecting the batch from the refined candidates.
+    n_rounds : int, default=5
+        The number of filtering rounds. If `n_rounds=0`, `final_strategy`
+        selects from all candidates.
+    n_batches : int, default=10
+        The number of batches each strategy selects per round.
+    subsample_ratio : float, default=0.4
+        The fraction of the current candidates that each strategy sees when
+        selecting one batch. It must be in `(0, 1]`.
+    max_subsample_size : int or None, default=None
+        If an integer, the maximum size of each subsample. This limits the
+        cost of the strategies on large pools.
+    filter_batch_size : int or None, default=None
+        The size of the batches selected during filtering. If `None`, the
+        `batch_size` of the query is used.
+    missing_label : scalar or string or np.nan or None, default=np.nan
+        Value to represent a missing label.
+    random_state : None or int or np.random.RandomState, default=None
+        The random state to use.
+
+    References
+    ----------
+    .. [1] D. Huseljic, M. Herde, L. Rauch, P. Hahn, and B. Sick. Cleaning
+       the Pool: Progressive Filtering of Unlabeled Pools in Deep Active
+       Learning. In IEEE/CVF Conf. Comput. Vis. Pattern Recognit., 2026.
+    """
+
+    def __init__(
+        self,
+        query_strategies=None,
+        final_strategy=None,
+        n_rounds=5,
+        n_batches=10,
+        subsample_ratio=0.4,
+        max_subsample_size=None,
+        filter_batch_size=None,
+        missing_label=MISSING_LABEL,
+        random_state=None,
+    ):
+        super().__init__(
+            missing_label=missing_label, random_state=random_state
+        )
+        self.query_strategies = query_strategies
+        self.final_strategy = final_strategy
+        self.n_rounds = n_rounds
+        self.n_batches = n_batches
+        self.subsample_ratio = subsample_ratio
+        self.max_subsample_size = max_subsample_size
+        self.filter_batch_size = filter_batch_size
+
+    @property
+    def _target_capabilities(self):
+        strategies = list(self.query_strategies or [])
+        strategies.append(self.final_strategy)
+        capabilities = None
+        for strategy in strategies:
+            strategy_capabilities = getattr(
+                strategy, "_target_capabilities", frozenset()
+            )
+            capabilities = (
+                strategy_capabilities
+                if capabilities is None
+                else capabilities & strategy_capabilities
+            )
+        return frozenset(capabilities)
+
+    def query(
+        self,
+        X,
+        y,
+        clf=None,
+        fit_clf=True,
+        sample_weight=None,
+        candidates=None,
+        batch_size=1,
+        return_utilities=False,
+    ):
+        """Determines for which candidate samples labels are to be queried.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Training data set, usually complete, i.e., including the labeled
+            and unlabeled samples.
+        y : array-like of shape (n_samples,) or (n_samples, n_outputs)
+            Labels of the training data set (possibly including unlabeled ones
+            indicated by `self.missing_label`).
+        clf : skactiveml.base.SkactivemlClassifier or None, default=None
+            Classifier passed to the strategies whose `query` accepts it.
+        fit_clf : bool, default=True
+            Defines whether `clf` is fitted on `X` and `y`. REFINE fits it
+            once and passes the fitted classifier to all strategies.
+        sample_weight : array-like of shape (n_samples,) or None, \
+                default=None
+            Weights of the training samples in `X`, passed to `clf` and the
+            strategies whose `query` accepts them.
+        candidates : None or array-like of shape (n_candidates,), \
+                dtype=int, default=None
+            - If `candidates` is `None`, the unlabeled samples from `(X,y)` are
+              considered as `candidates`.
+            - If `candidates` is of shape `(n_candidates,)` and of type
+              `int`, `candidates` is considered as the indices of the
+              samples in `(X,y)`.
+        batch_size : int, default=1
+            The number of samples to be selected in one AL cycle.
+        return_utilities : bool, default=False
+            If `True`, also return the utilities of `final_strategy`.
+
+        Returns
+        -------
+        query_indices : numpy.ndarray of shape (batch_size,)
+            The query indices indicate for which candidate sample a label is
+            to be queried. They refer to the samples in `X`.
+        utilities : numpy.ndarray of shape (batch_size, n_samples)
+            The utilities of `final_strategy` for the refined candidates.
+            Candidates that were filtered out get the utility `-np.inf`, and
+            non-candidates, including the labeled samples, get `np.nan`.
+        """
+        self._check_strategies()
+        mask_type = "multi-label" if np.ndim(y) == 2 else "single-output"
+        X, y, candidates, batch_size, return_utilities = self._validate_data(
+            X,
+            y,
+            candidates,
+            batch_size,
+            return_utilities,
+            reset=True,
+            target_type=mask_type,
+        )
+        _, mapping = self._transform_candidates(
+            candidates, X, y, enforce_mapping=True, target_type=mask_type
+        )
+        check_scalar(self.n_rounds, "n_rounds", int, min_val=0)
+        check_scalar(self.n_batches, "n_batches", int, min_val=1)
+        check_scalar(
+            self.subsample_ratio,
+            "subsample_ratio",
+            float,
+            min_val=0.0,
+            max_val=1.0,
+            min_inclusive=False,
+        )
+        if self.max_subsample_size is not None:
+            check_scalar(
+                self.max_subsample_size, "max_subsample_size", int, min_val=1
+            )
+        filter_batch_size = batch_size
+        if self.filter_batch_size is not None:
+            check_scalar(
+                self.filter_batch_size, "filter_batch_size", int, min_val=1
+            )
+            filter_batch_size = self.filter_batch_size
+        check_type(fit_clf, "fit_clf", bool)
+        random_state = self.random_state_
+
+        # Fit the classifier once and pass the fitted one to all strategies.
+        if clf is not None:
+            check_type(clf, "clf", SkactivemlClassifier)
+            check_equal_missing_label(clf.missing_label, self.missing_label_)
+            if fit_clf:
+                clf = clone(clf)
+                if sample_weight is None:
+                    clf.fit(X, y)
+                else:
+                    clf.fit(X, y, sample_weight=sample_weight)
+        query_kwargs = {"clf": clf, "fit_clf": False}
+        if sample_weight is not None:
+            query_kwargs["sample_weight"] = sample_weight
+
+        # Clones seeded from `random_state_` keep queries reproducible and
+        # keep cached state of the passed strategies out of later queries.
+        query_strategies = [
+            self._clone_strategy(strategy, random_state)
+            for strategy in self.query_strategies
+        ]
+        final_strategy = self._clone_strategy(
+            self.final_strategy, random_state
+        )
+
+        pool = np.asarray(mapping)
+        self.pool_sizes_ = [len(pool)]
+        for _ in range(self.n_rounds):
+            new_pool = self._filter(
+                query_strategies,
+                X,
+                y,
+                pool,
+                filter_batch_size,
+                query_kwargs,
+                random_state,
+            )
+            # The final strategy needs at least `batch_size` candidates.
+            if len(new_pool) < batch_size:
+                break
+            pool = new_pool
+            self.pool_sizes_.append(len(pool))
+        self.refined_candidates_ = pool
+
+        qs_output = call_func(
+            final_strategy.query,
+            X=X,
+            y=y,
+            candidates=pool,
+            batch_size=batch_size,
+            return_utilities=return_utilities,
+            **query_kwargs,
+        )
+        if not return_utilities:
+            return qs_output
+        query_indices, utilities = qs_output
+        filtered_out = np.setdiff1d(mapping, pool)
+        utilities[:, filtered_out] = -np.inf
+        return query_indices, utilities
+
+    def _clone_strategy(self, strategy, random_state):
+        """Clone `strategy` with REFINE's missing label and a new seed."""
+        return clone(strategy).set_params(
+            missing_label=self.missing_label,
+            random_state=random_state.randint(2**31 - 1),
+        )
+
+    def _filter(
+        self,
+        query_strategies,
+        X,
+        y,
+        pool,
+        batch_size,
+        query_kwargs,
+        random_state,
+    ):
+        """Run one round of progressive filtering on `pool`."""
+        size = max(batch_size, int(self.subsample_ratio * len(pool)))
+        if self.max_subsample_size is not None:
+            size = min(size, self.max_subsample_size)
+        size = min(size, len(pool))
+        selected = []
+        for strategy in query_strategies:
+            for _ in range(self.n_batches):
+                subsample = random_state.choice(pool, size=size, replace=False)
+                query_indices = call_func(
+                    strategy.query,
+                    X=X,
+                    y=y,
+                    candidates=subsample,
+                    batch_size=min(batch_size, size),
+                    **query_kwargs,
+                )
+                selected.append(np.asarray(query_indices))
+        return np.unique(np.concatenate(selected))
+
+    def _check_strategies(self):
+        """Check the types of all strategies."""
+        if not isinstance(self.query_strategies, (list, tuple)) or not len(
+            self.query_strategies
+        ):
+            raise TypeError(
+                "`query_strategies` must be a non-empty list of "
+                "`SingleAnnotatorPoolQueryStrategy` objects."
+            )
+        for name, strategy in [
+            *[("query_strategies", s) for s in self.query_strategies],
+            ("final_strategy", self.final_strategy),
+        ]:
+            if not isinstance(strategy, SingleAnnotatorPoolQueryStrategy):
+                raise TypeError(
+                    f"`{name}` contains an object of type `{type(strategy)}`"
+                    f" but must contain `SingleAnnotatorPoolQueryStrategy` "
+                    f"objects."
+                )

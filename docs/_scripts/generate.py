@@ -208,6 +208,10 @@ def get_strategy_metadata(data):
         # A task-agnostic strategy exposes the target kinds they can preserve;
         # the overview explicitly notes the dependency on the wrapped method.
         params["query_strategy"] = skactiveml.pool.RandomSampling()
+    if cls is skactiveml.pool.Refine:
+        # REFINE supports the target kinds that all its strategies support.
+        params["query_strategies"] = [skactiveml.pool.RandomSampling()]
+        params["final_strategy"] = skactiveml.pool.RandomSampling()
     params.update(data.get("capability_params", {}))
     declared = cls(**params)._target_capabilities
     tags = set(data["tags"])
