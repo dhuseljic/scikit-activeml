@@ -156,6 +156,8 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
             non-candidates, including the labeled samples, get `np.nan`.
         """
         self._check_strategies()
+
+        # Validate the inputs; a two-dimensional `y` is read as multi-label.
         mask_type = "multi-label" if np.ndim(y) == 2 else "single-output"
         X, y, candidates, batch_size, return_utilities = self._validate_data(
             X,
@@ -166,9 +168,13 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
             reset=True,
             target_type=mask_type,
         )
+
+        # Indices of the candidates in `X`; the strategies query by index.
         _, mapping = self._transform_candidates(
             candidates, X, y, enforce_mapping=True, target_type=mask_type
         )
+
+        # Check the parameters; filtering batches default to `batch_size`.
         check_scalar(self.n_rounds, "n_rounds", int, min_val=0)
         check_scalar(self.n_batches, "n_batches", int, min_val=1)
         check_scalar(
@@ -202,6 +208,8 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
                     clf.fit(X, y)
                 else:
                     clf.fit(X, y, sample_weight=sample_weight)
+
+        # Arguments for all strategies; `call_func` drops unknown ones.
         query_kwargs = {"clf": clf, "fit_clf": False}
         if sample_weight is not None:
             query_kwargs["sample_weight"] = sample_weight
@@ -216,6 +224,7 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
             self.final_strategy, random_state
         )
 
+        # Progressive filtering: each round keeps only the selected samples.
         pool = np.asarray(mapping)
         self.pool_sizes_ = [len(pool)]
         for _ in range(self.n_rounds):
@@ -235,6 +244,7 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
             self.pool_sizes_.append(len(pool))
         self.refined_candidates_ = pool
 
+        # The final strategy selects the batch from the refined candidates.
         qs_output = call_func(
             final_strategy.query,
             X=X,
@@ -246,6 +256,7 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         )
         if not return_utilities:
             return qs_output
+        # Candidates that were filtered out get the lowest utility.
         query_indices, utilities = qs_output
         filtered_out = np.setdiff1d(mapping, pool)
         utilities[:, filtered_out] = -np.inf
@@ -269,10 +280,13 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         random_state,
     ):
         """Run one round of progressive filtering on `pool`."""
+        # Subsample size: a share of the pool, at least one batch, capped.
         size = max(batch_size, int(self.subsample_ratio * len(pool)))
         if self.max_subsample_size is not None:
             size = min(size, self.max_subsample_size)
         size = min(size, len(pool))
+
+        # Each strategy selects `n_batches` batches from random subsamples.
         selected = []
         for strategy in query_strategies:
             for _ in range(self.n_batches):
@@ -286,10 +300,13 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
                     **query_kwargs,
                 )
                 selected.append(np.asarray(query_indices))
+
+        # The union of all selected samples is the pool of the next round.
         return np.unique(np.concatenate(selected))
 
     def _check_strategies(self):
         """Check the types of all strategies."""
+        # `query_strategies` must be a non-empty list or tuple.
         if not isinstance(self.query_strategies, (list, tuple)) or not len(
             self.query_strategies
         ):
@@ -297,6 +314,7 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
                 "`query_strategies` must be a non-empty list of "
                 "`SingleAnnotatorPoolQueryStrategy` objects."
             )
+        # All strategies must be `SingleAnnotatorPoolQueryStrategy` objects.
         for name, strategy in [
             *[("query_strategies", s) for s in self.query_strategies],
             ("final_strategy", self.final_strategy),
