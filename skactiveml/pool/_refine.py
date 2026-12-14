@@ -1,6 +1,9 @@
 """REFINE: progressive filtering with an ensemble of query strategies."""
 
+import warnings
+
 import numpy as np
+from joblib import Parallel, delayed
 from sklearn import clone
 
 from ..base import SingleAnnotatorPoolQueryStrategy, SkactivemlClassifier
@@ -24,7 +27,8 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
     union of all selected samples forms the candidates of the next round.
     Second, `final_strategy` selects the batch from the refined candidates.
     The paper uses a coverage-based strategy, such as
-    :class:`~skactiveml.pool.UHerding`, for this stage.
+    :class:`~skactiveml.pool.UHerding`, for this stage. The strategy calls of
+    a round are independent and run in parallel with `n_jobs`.
 
     REFINE uses clones of its strategies with its own `missing_label` and
     with seeds drawn from its `random_state`. It supports the target
@@ -52,6 +56,15 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
     filter_batch_size : int or None, default=None
         The size of the batches selected during filtering. If `None`, the
         `batch_size` of the query is used.
+    n_jobs : int, default=1
+        The number of strategy calls of a filtering round that run in
+        parallel. If `n_jobs=-1`, all CPU cores are used. Each call queries
+        its own copy of the strategy, so the results do not depend on
+        `n_jobs`. For further details refer to `n_jobs` in
+        `joblib.Parallel`.
+    parallel_dict : dict or None, default=None
+        Further arguments passed to `joblib.Parallel`, e.g., `backend`. Note
+        that `n_jobs` should not be set in `parallel_dict`.
     missing_label : scalar or string or np.nan or None, default=np.nan
         Value to represent a missing label.
     random_state : None or int or np.random.RandomState, default=None
@@ -73,6 +86,8 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         subsample_ratio=0.4,
         max_subsample_size=None,
         filter_batch_size=None,
+        n_jobs=1,
+        parallel_dict=None,
         missing_label=MISSING_LABEL,
         random_state=None,
     ):
@@ -86,6 +101,8 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         self.subsample_ratio = subsample_ratio
         self.max_subsample_size = max_subsample_size
         self.filter_batch_size = filter_batch_size
+        self.n_jobs = n_jobs
+        self.parallel_dict = parallel_dict
 
     @property
     def _target_capabilities(self):
@@ -195,6 +212,7 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
                 self.filter_batch_size, "filter_batch_size", int, min_val=1
             )
             filter_batch_size = self.filter_batch_size
+        parallel_dict = self._check_parallel_dict()
         check_type(fit_clf, "fit_clf", bool)
         random_state = self.random_state_
 
@@ -225,23 +243,26 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         )
 
         # Progressive filtering: each round keeps only the selected samples.
+        # The workers are reused across rounds.
         pool = np.asarray(mapping)
         self.pool_sizes_ = [len(pool)]
-        for _ in range(self.n_rounds):
-            new_pool = self._filter(
-                query_strategies,
-                X,
-                y,
-                pool,
-                filter_batch_size,
-                query_kwargs,
-                random_state,
-            )
-            # The final strategy needs at least `batch_size` candidates.
-            if len(new_pool) < batch_size:
-                break
-            pool = new_pool
-            self.pool_sizes_.append(len(pool))
+        with Parallel(**parallel_dict) as parallel:
+            for _ in range(self.n_rounds):
+                new_pool = self._filter(
+                    query_strategies,
+                    X,
+                    y,
+                    pool,
+                    filter_batch_size,
+                    query_kwargs,
+                    random_state,
+                    parallel,
+                )
+                # The final strategy needs at least `batch_size` candidates.
+                if len(new_pool) < batch_size:
+                    break
+                pool = new_pool
+                self.pool_sizes_.append(len(pool))
         self.refined_candidates_ = pool
 
         # The final strategy selects the batch from the refined candidates.
@@ -278,6 +299,7 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         batch_size,
         query_kwargs,
         random_state,
+        parallel,
     ):
         """Run one round of progressive filtering on `pool`."""
         # Subsample size: a share of the pool, at least one batch, capped.
@@ -286,23 +308,54 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
             size = min(size, self.max_subsample_size)
         size = min(size, len(pool))
 
-        # Each strategy selects `n_batches` batches from random subsamples.
-        selected = []
-        for strategy in query_strategies:
-            for _ in range(self.n_batches):
-                subsample = random_state.choice(pool, size=size, replace=False)
-                query_indices = call_func(
-                    strategy.query,
-                    X=X,
-                    y=y,
-                    candidates=subsample,
-                    batch_size=min(batch_size, size),
-                    **query_kwargs,
-                )
-                selected.append(np.asarray(query_indices))
+        # Each strategy selects `n_batches` batches from random subsamples,
+        # drawn strategy by strategy before any call.
+        tasks = [
+            (strategy, random_state.choice(pool, size=size, replace=False))
+            for strategy in query_strategies
+            for _ in range(self.n_batches)
+        ]
+
+        # The calls are independent, so they can run in parallel. Each call
+        # queries its own clone, which keeps the seed of the strategy, so
+        # concurrent calls cannot share fitted attributes.
+        selected = parallel(
+            delayed(call_func)(
+                clone(strategy).query,
+                X=X,
+                y=y,
+                candidates=subsample,
+                batch_size=min(batch_size, size),
+                **query_kwargs,
+            )
+            for strategy, subsample in tasks
+        )
 
         # The union of all selected samples is the pool of the next round.
-        return np.unique(np.concatenate(selected))
+        return np.unique(np.concatenate([np.asarray(s) for s in selected]))
+
+    def _check_parallel_dict(self):
+        """Check `n_jobs` and `parallel_dict` and merge them."""
+        check_scalar(self.n_jobs, "n_jobs", int)
+        if self.n_jobs == 0:
+            raise ValueError("`n_jobs` must not be 0.")
+        if self.parallel_dict is None:
+            parallel_dict = {}
+        elif isinstance(self.parallel_dict, dict):
+            parallel_dict = self.parallel_dict.copy()
+            if "n_jobs" in parallel_dict:
+                warnings.warn(
+                    f"`n_jobs` ({parallel_dict['n_jobs']}) is specified in "
+                    f"`parallel_dict`. This will be replaced with "
+                    f"`n_jobs={self.n_jobs}`."
+                )
+        else:
+            raise TypeError(
+                f"`parallel_dict` is of type `{type(self.parallel_dict)}` "
+                f"but must be a dictionary or None."
+            )
+        parallel_dict["n_jobs"] = self.n_jobs
+        return parallel_dict
 
     def _check_strategies(self):
         """Check the types of all strategies."""

@@ -137,6 +137,31 @@ class TestRefine(TemplateSingleAnnotatorPoolQueryStrategy, unittest.TestCase):
         test_cases += [(0, ValueError), (1.0, TypeError), (3, None)]
         self._test_param("init", "filter_batch_size", test_cases)
 
+    def test_init_param_n_jobs(self, test_cases=None):
+        test_cases = [] if test_cases is None else test_cases
+        test_cases += [
+            (0, ValueError),
+            (1.0, TypeError),
+            ("multi", TypeError),
+            (-1, None),
+            (2, None),
+        ]
+        self._test_param("init", "n_jobs", test_cases)
+
+    def test_init_param_parallel_dict(self, test_cases=None):
+        test_cases = [] if test_cases is None else test_cases
+        test_cases += [
+            (0, TypeError),
+            ("multi", TypeError),
+            ({"backend": "threading"}, None),
+        ]
+        self._test_param("init", "parallel_dict", test_cases)
+
+        # `n_jobs` in `parallel_dict` is replaced by `n_jobs`.
+        qs = Refine(**self.init_default_params, parallel_dict={"n_jobs": 2})
+        with self.assertWarns(UserWarning):
+            qs.query(**self.query_default_params_clf)
+
     def test_query_param_clf(self, test_cases=None):
         test_cases = [] if test_cases is None else test_cases
         test_cases += [
@@ -249,6 +274,21 @@ class TestRefine(TemplateSingleAnnotatorPoolQueryStrategy, unittest.TestCase):
         self.assertEqual(qs.pool_sizes_, [len(unlbld)])
         self.assertEqual(len(np.unique(query_indices)), batch_size)
 
+        # The calls of a round are independent, so running them in parallel
+        # leaves the query unchanged.
+        init_params = deepcopy(self.init_default_params)
+        init_params["query_strategies"].append(CoreSet())
+        expected = Refine(**init_params).query(
+            **query_params, batch_size=batch_size, return_utilities=True
+        )
+        for parallel_dict in [None, {"backend": "threading"}]:
+            qs = Refine(**init_params, n_jobs=2, parallel_dict=parallel_dict)
+            query_indices, utilities = qs.query(
+                **query_params, batch_size=batch_size, return_utilities=True
+            )
+            np.testing.assert_array_equal(query_indices, expected[0])
+            np.testing.assert_array_equal(utilities, expected[1])
+
         # The classifier is fitted once with the sample weights.
         query_params["sample_weight"] = np.ones(len(self.y))
         qs = Refine(**self.init_default_params)
@@ -268,3 +308,11 @@ class TestRefine(TemplateSingleAnnotatorPoolQueryStrategy, unittest.TestCase):
         self.assertTrue(np.isin(query_indices, qs.refined_candidates_).all())
         self.assertTrue(np.isin(qs.refined_candidates_, unlbld).all())
         self.assertEqual(utilities.shape, (2, len(query_params["X"])))
+
+        # Running the calls of a round in parallel leaves the query unchanged.
+        qs = Refine(**self._multilabel_init_params(), n_jobs=2)
+        query_indices_parallel, utilities_parallel = qs.query(
+            **query_params, batch_size=2, return_utilities=True
+        )
+        np.testing.assert_array_equal(query_indices_parallel, query_indices)
+        np.testing.assert_array_equal(utilities_parallel, utilities)
