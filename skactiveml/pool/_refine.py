@@ -60,8 +60,10 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         The number of strategy calls of a filtering round that run in
         parallel. If `n_jobs=-1`, all CPU cores are used. Each call queries
         its own copy of the strategy, so the results do not depend on
-        `n_jobs`. For further details refer to `n_jobs` in
-        `joblib.Parallel`.
+        `n_jobs`. With joblib's default backend, each process uses the number
+        of CPUs divided by `n_jobs` as threads, unless a variable such as
+        `OMP_NUM_THREADS` is set, which every process then inherits. For
+        further details refer to `n_jobs` in `joblib.Parallel`.
     parallel_dict : dict or None, default=None
         Further arguments passed to `joblib.Parallel`, e.g., `backend`. Note
         that `n_jobs` should not be set in `parallel_dict`.
