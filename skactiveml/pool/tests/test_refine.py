@@ -1,7 +1,10 @@
+import os
 import unittest
 from copy import deepcopy
+from unittest import mock
 
 import numpy as np
+from joblib import cpu_count
 from sklearn.datasets import load_breast_cancer
 from sklearn.multioutput import MultiOutputClassifier
 from sklearn.naive_bayes import GaussianNB
@@ -24,6 +27,34 @@ from skactiveml.utils import MISSING_LABEL, unlabeled_indices
 class DummyNonQueryStrategy:
     def query(self, **kwargs):
         pass
+
+
+class ThreadCheckSampling(RandomSampling):
+    """Random sampling that fails unless `OMP_NUM_THREADS` is `n_threads`."""
+
+    def __init__(
+        self, n_threads=None, missing_label=MISSING_LABEL, random_state=None
+    ):
+        super().__init__(
+            missing_label=missing_label, random_state=random_state
+        )
+        self.n_threads = n_threads
+
+    def query(
+        self, X, y, candidates=None, batch_size=1, return_utilities=False
+    ):
+        n_threads = os.environ.get("OMP_NUM_THREADS")
+        if n_threads != self.n_threads:
+            raise AssertionError(
+                f"`OMP_NUM_THREADS` is {n_threads}, not {self.n_threads}."
+            )
+        return super().query(
+            X,
+            y,
+            candidates=candidates,
+            batch_size=batch_size,
+            return_utilities=return_utilities,
+        )
 
 
 class TestRefine(TemplateSingleAnnotatorPoolQueryStrategy, unittest.TestCase):
@@ -294,6 +325,33 @@ class TestRefine(TemplateSingleAnnotatorPoolQueryStrategy, unittest.TestCase):
         qs = Refine(**self.init_default_params)
         query_indices = qs.query(**query_params, batch_size=batch_size)
         self.assertEqual(query_indices.shape, (batch_size,))
+
+    def test_query_n_jobs_threads(self):
+        # Without a chosen backend, the CPUs are split among the loky
+        # processes, even if `OMP_NUM_THREADS` is set. With a chosen backend,
+        # joblib passes `OMP_NUM_THREADS` on to every process.
+        split = str(max(cpu_count() // 2, 1))
+        env = "2" if split == "1" else "1"
+        cases = [
+            (2, None, split),
+            (2, {"backend": "loky"}, env),
+            (2, {"backend": None}, env),
+            (2, {"backend": "threading"}, env),
+            (1, None, env),
+        ]
+        init_params = deepcopy(self.init_default_params)
+        with mock.patch.dict(os.environ, {"OMP_NUM_THREADS": env}):
+            for n_jobs, parallel_dict, n_threads in cases:
+                with self.subTest(n_jobs=n_jobs, parallel_dict=parallel_dict):
+                    init_params["query_strategies"] = [
+                        ThreadCheckSampling(n_threads=n_threads)
+                    ]
+                    qs = Refine(
+                        **init_params,
+                        n_jobs=n_jobs,
+                        parallel_dict=parallel_dict,
+                    )
+                    qs.query(**self.query_default_params_clf)
 
     def test_query_multilabel(self):
         query_params = deepcopy(self.query_default_params_clf_multilabel)

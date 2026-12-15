@@ -3,7 +3,13 @@
 import warnings
 
 import numpy as np
-from joblib import Parallel, delayed
+from joblib import (
+    Parallel,
+    cpu_count,
+    delayed,
+    effective_n_jobs,
+    parallel_config,
+)
 from sklearn import clone
 
 from ..base import SingleAnnotatorPoolQueryStrategy, SkactivemlClassifier
@@ -60,13 +66,17 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         The number of strategy calls of a filtering round that run in
         parallel. If `n_jobs=-1`, all CPU cores are used. Each call queries
         its own copy of the strategy, so the results do not depend on
-        `n_jobs`. With joblib's default backend, each process uses the number
-        of CPUs divided by `n_jobs` as threads, unless a variable such as
-        `OMP_NUM_THREADS` is set, which every process then inherits. For
-        further details refer to `n_jobs` in `joblib.Parallel`.
+        `n_jobs`. Unless `parallel_dict` sets `backend`, the calls run in
+        joblib's loky processes, each of which uses the number of CPUs
+        divided by the number of processes as threads, even if a variable
+        such as `OMP_NUM_THREADS` is set. For further details refer to
+        `n_jobs` in `joblib.Parallel`.
     parallel_dict : dict or None, default=None
-        Further arguments passed to `joblib.Parallel`, e.g., `backend`. Note
-        that `n_jobs` should not be set in `parallel_dict`.
+        Further arguments passed to `joblib.Parallel`. Note that `n_jobs`
+        should not be set in `parallel_dict`. If it sets `backend`, the
+        threads of each process are left to joblib, which passes a variable
+        such as `OMP_NUM_THREADS` on to every process. Set `backend=None` to
+        use the backend chosen with `joblib.parallel_config`.
     missing_label : scalar or string or np.nan or None, default=np.nan
         Value to represent a missing label.
     random_state : None or int or np.random.RandomState, default=None
@@ -214,7 +224,7 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
                 self.filter_batch_size, "filter_batch_size", int, min_val=1
             )
             filter_batch_size = self.filter_batch_size
-        parallel_dict = self._check_parallel_dict()
+        parallel_dict, config_dict = self._check_parallel_dict()
         check_type(fit_clf, "fit_clf", bool)
         random_state = self.random_state_
 
@@ -248,7 +258,10 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         # The workers are reused across rounds.
         pool = np.asarray(mapping)
         self.pool_sizes_ = [len(pool)]
-        with Parallel(**parallel_dict) as parallel:
+        with (
+            parallel_config(**config_dict),
+            Parallel(**parallel_dict) as parallel,
+        ):
             for _ in range(self.n_rounds):
                 new_pool = self._filter(
                     query_strategies,
@@ -337,7 +350,15 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         return np.unique(np.concatenate([np.asarray(s) for s in selected]))
 
     def _check_parallel_dict(self):
-        """Check `n_jobs` and `parallel_dict` and merge them."""
+        """Check `n_jobs` and `parallel_dict`.
+
+        Returns
+        -------
+        parallel_dict : dict
+            The arguments of `joblib.Parallel`, including `n_jobs`.
+        config_dict : dict
+            The arguments of `joblib.parallel_config`.
+        """
         check_scalar(self.n_jobs, "n_jobs", int)
         if self.n_jobs == 0:
             raise ValueError("`n_jobs` must not be 0.")
@@ -357,7 +378,16 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
                 f"but must be a dictionary or None."
             )
         parallel_dict["n_jobs"] = self.n_jobs
-        return parallel_dict
+
+        # Without a chosen backend, the CPUs are split evenly among the loky
+        # processes. Setting the threads explicitly keeps joblib from passing
+        # a set `OMP_NUM_THREADS` on to every process, which would run
+        # `n_jobs` times that many threads.
+        if self.n_jobs == 1 or "backend" in parallel_dict:
+            return parallel_dict, {}
+        n_threads = max(cpu_count() // effective_n_jobs(self.n_jobs), 1)
+        config_dict = {"backend": "loky", "inner_max_num_threads": n_threads}
+        return parallel_dict, config_dict
 
     def _check_strategies(self):
         """Check the types of all strategies."""
