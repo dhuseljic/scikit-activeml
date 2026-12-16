@@ -36,8 +36,10 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
     :class:`~skactiveml.pool.UHerding`, for this stage. The strategy calls of
     a round are independent and run in parallel with `n_jobs`.
 
-    REFINE uses clones of its strategies with its own `missing_label` and
-    with seeds drawn from its `random_state`. It supports the target
+    Each strategy call uses its own clone of the strategy with REFINE's
+    `missing_label` and a new seed drawn from REFINE's `random_state`, so the
+    batches of a strategy are independent across batches and rounds. REFINE
+    supports the target
     combinations that all its strategies support. Each row of a
     two-dimensional `y` is one sample, so it must be either fully labeled or
     fully unlabeled.
@@ -246,10 +248,7 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
 
         # Clones seeded from `random_state_` keep queries reproducible and
         # keep cached state of the passed strategies out of later queries.
-        query_strategies = [
-            self._clone_strategy(strategy, random_state)
-            for strategy in self.query_strategies
-        ]
+        # The filtering strategies are cloned for each call in `_filter`.
         final_strategy = self._clone_strategy(
             self.final_strategy, random_state
         )
@@ -264,7 +263,7 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         ):
             for _ in range(self.n_rounds):
                 new_pool = self._filter(
-                    query_strategies,
+                    self.query_strategies,
                     X,
                     y,
                     pool,
@@ -317,26 +316,59 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         parallel,
     ):
         """Run one round of progressive filtering on `pool`."""
+        selected = self._select_batches(
+            query_strategies,
+            X,
+            y,
+            pool,
+            batch_size,
+            query_kwargs,
+            random_state,
+            parallel,
+        )
+        # The union of all selected samples is the pool of the next round.
+        return np.unique(np.concatenate(selected))
+
+    def _select_batches(
+        self,
+        query_strategies,
+        X,
+        y,
+        pool,
+        batch_size,
+        query_kwargs,
+        random_state,
+        parallel,
+    ):
+        """Select `n_batches` batches per strategy from subsamples of `pool`.
+
+        Returns the indices selected in each batch as a list of arrays,
+        strategy by strategy.
+        """
         # Subsample size: a share of the pool, at least one batch, capped.
         size = max(batch_size, int(self.subsample_ratio * len(pool)))
         if self.max_subsample_size is not None:
             size = min(size, self.max_subsample_size)
         size = min(size, len(pool))
 
-        # Each strategy selects `n_batches` batches from random subsamples,
-        # drawn strategy by strategy before any call.
-        tasks = [
-            (strategy, random_state.choice(pool, size=size, replace=False))
-            for strategy in query_strategies
-            for _ in range(self.n_batches)
-        ]
+        # Each call gets its own random subsample and its own clone with a
+        # new seed. With a shared seed, every call of a strategy would start
+        # from the same random state, as `y` does not change during a query.
+        # Drawing all of them before any call keeps the results independent
+        # of `n_jobs`, and separate clones keep concurrent calls from
+        # sharing fitted attributes.
+        tasks = []
+        for strategy in query_strategies:
+            for _ in range(self.n_batches):
+                subsample = random_state.choice(pool, size=size, replace=False)
+                tasks.append(
+                    (self._clone_strategy(strategy, random_state), subsample)
+                )
 
-        # The calls are independent, so they can run in parallel. Each call
-        # queries its own clone, which keeps the seed of the strategy, so
-        # concurrent calls cannot share fitted attributes.
+        # The calls are independent, so they can run in parallel.
         selected = parallel(
             delayed(call_func)(
-                clone(strategy).query,
+                strategy.query,
                 X=X,
                 y=y,
                 candidates=subsample,
@@ -345,9 +377,7 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
             )
             for strategy, subsample in tasks
         )
-
-        # The union of all selected samples is the pool of the next round.
-        return np.unique(np.concatenate([np.asarray(s) for s in selected]))
+        return [np.asarray(s) for s in selected]
 
     def _check_parallel_dict(self):
         """Check `n_jobs` and `parallel_dict`.

@@ -305,6 +305,17 @@ class TestRefine(TemplateSingleAnnotatorPoolQueryStrategy, unittest.TestCase):
         self.assertEqual(qs.pool_sizes_, [len(unlbld)])
         self.assertEqual(len(np.unique(query_indices)), batch_size)
 
+        # Each call of a strategy has its own seed, so the batches of a
+        # strategy differ even if every subsample is the whole pool.
+        init_params = deepcopy(self.init_default_params)
+        init_params["query_strategies"] = [RandomSampling(random_state=0)]
+        init_params["subsample_ratio"] = 1.0
+        init_params["n_batches"] = 5
+        init_params["n_rounds"] = 1
+        qs = Refine(**init_params)
+        qs.query(**query_params, batch_size=batch_size)
+        self.assertGreater(qs.pool_sizes_[1], batch_size)
+
         # The calls of a round are independent, so running them in parallel
         # leaves the query unchanged.
         init_params = deepcopy(self.init_default_params)
