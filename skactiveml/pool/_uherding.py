@@ -20,6 +20,7 @@ from ..utils import (
     check_type,
     labeled_indices,
     rand_argmax,
+    unlabeled_indices,
 )
 from ..utils._validation import _canonicalize_multilabel_probas
 from ..utils._target import _check_target_spec_capability
@@ -52,6 +53,12 @@ class UHerding(SingleAnnotatorPoolQueryStrategy):
     objective itself is unchanged, because it operates on the sample
     representations only. Correlations between label outputs therefore
     influence neither the uncertainty weight nor the coverage objective.
+
+    By default, the coverage is measured on the candidates, as in [1]_. If
+    the candidates are only a part of the unlabeled samples, e.g., because
+    another strategy preselected them, `coverage_set='unlabeled'` measures it
+    on all unlabeled samples instead, while the batch is still selected from
+    the candidates.
 
     Parameters
     ----------
@@ -130,6 +137,18 @@ class UHerding(SingleAnnotatorPoolQueryStrategy):
         supported, because its result grows with the number of label outputs.
         Only the callability of the reduction is validated at runtime, so a
         violating reduction silently changes the acquisition scale.
+    coverage_set : 'candidates' or 'unlabeled', default='candidates'
+        The samples that the batch is to cover.
+
+        - If `coverage_set='candidates'`, the candidates are covered.
+        - If `coverage_set='unlabeled'`, the unlabeled samples in `(X, y)`
+          are covered. If there are none, the candidates are covered.
+
+    max_coverage_samples : int or None, default=None
+        If an integer, the maximum number of samples to cover with
+        `coverage_set='unlabeled'`. If there are more unlabeled samples, a
+        random subset of this size is covered. This limits the kernel matrix
+        to `max_coverage_samples` times the number of candidates.
 
     References
     ----------
@@ -153,6 +172,8 @@ class UHerding(SingleAnnotatorPoolQueryStrategy):
         missing_label=MISSING_LABEL,
         random_state=None,
         multilabel_aggregation_fn=np.mean,
+        coverage_set="candidates",
+        max_coverage_samples=None,
     ):
         super().__init__(
             missing_label=missing_label,
@@ -169,6 +190,8 @@ class UHerding(SingleAnnotatorPoolQueryStrategy):
         self.metric_dict = metric_dict
         self.adaptive_sigma = adaptive_sigma
         self.multilabel_aggregation_fn = multilabel_aggregation_fn
+        self.coverage_set = coverage_set
+        self.max_coverage_samples = max_coverage_samples
 
     @property
     def _target_capabilities(self):
@@ -363,6 +386,38 @@ class UHerding(SingleAnnotatorPoolQueryStrategy):
                 max_val=1.0,
             )
 
+        check_type(self.coverage_set, "coverage_set", str)
+        if self.coverage_set not in ["candidates", "unlabeled"]:
+            raise ValueError(
+                f"`coverage_set` must be 'candidates' or 'unlabeled', got "
+                f"{self.coverage_set!r}."
+            )
+        if self.max_coverage_samples is not None:
+            check_scalar(
+                self.max_coverage_samples,
+                "max_coverage_samples",
+                int,
+                min_val=1,
+            )
+
+        # Determine the samples to cover, where `None` means the candidates.
+        X_cov = None
+        if self.coverage_set == "unlabeled":
+            cov_idx = unlabeled_indices(
+                y=y,
+                missing_label=self.missing_label_,
+                target_type=target_spec.target_type,
+            )
+            max_samples = self.max_coverage_samples
+            if max_samples is not None and len(cov_idx) > max_samples:
+                cov_idx = np.sort(
+                    self.random_state_.choice(
+                        cov_idx, size=max_samples, replace=False
+                    )
+                )
+            if len(cov_idx) > 0:
+                X_cov = X[cov_idx]
+
         # Calibrate classifier by selecting a corresponding temperature.
         tau = self._select_temperature(
             X=X,
@@ -375,29 +430,40 @@ class UHerding(SingleAnnotatorPoolQueryStrategy):
 
         # Infer probabilities and if available logits as well as embeddings.
         n_outputs = len(target_spec.classes) if is_multilabel else None
-        probas_cand, logits_cand, X_cand_repr = self._predict_with_extras(
+        probas_cov, logits_cov, X_cand_repr = self._predict_with_extras(
             clf_eval, X_cand, is_multilabel=is_multilabel, n_outputs=n_outputs
         )
         if X_cand_repr is None:
             X_cand_repr = X_cand
-        if logits_cand is not None:
+        X_cov_repr = None
+        if X_cov is not None:
+            probas_cov, logits_cov, X_cov_repr = self._predict_with_extras(
+                clf_eval,
+                X_cov,
+                is_multilabel=is_multilabel,
+                n_outputs=n_outputs,
+            )
+            if X_cov_repr is None:
+                X_cov_repr = X_cov
+        if logits_cov is not None:
             if is_multilabel:
-                probas_cand = expit(logits_cand / tau)
+                probas_cov = expit(logits_cov / tau)
             else:
-                probas_cand = softmax(logits_cand / tau, axis=1)
+                probas_cov = softmax(logits_cov / tau, axis=1)
 
-        # Compute uncertainty scores by either using the original probability
-        # scores or the calibrated ones, if logits were available.
-        unc_cand = uncertainty_scores(
-            probas=probas_cand,
+        # Compute uncertainty scores of the samples to cover by either using
+        # the original probability scores or the calibrated ones, if logits
+        # were available.
+        unc_cov = uncertainty_scores(
+            probas=probas_cov,
             method=self.method,
             is_multilabel=is_multilabel,
             multilabel_aggregation_fn=self.multilabel_aggregation_fn,
         )
-        if not np.all(np.isfinite(unc_cand)) or np.allclose(unc_cand, 0.0):
+        if not np.all(np.isfinite(unc_cov)) or np.allclose(unc_cov, 0.0):
             # Fall back to pure coverage if the uncertainty model carries no
             # information, e.g. when only one class has been observed so far.
-            unc_cand = np.ones_like(unc_cand)
+            unc_cov = np.ones_like(unc_cov)
 
         # Get embeddings for the labeled samples.
         labeled_idx = labeled_indices(
@@ -416,9 +482,11 @@ class UHerding(SingleAnnotatorPoolQueryStrategy):
             if X_labeled_repr is None:
                 X_labeled_repr = X[labeled_idx]
 
-        # Normalize candidate and labeled samples to unit length.
+        # Normalize all representations to unit length.
         if self.normalize_samples:
             X_cand_repr = normalize(X_cand_repr, copy=True)
+            if X_cov_repr is not None:
+                X_cov_repr = normalize(X_cov_repr, copy=True)
             if X_labeled_repr is not None:
                 X_labeled_repr = normalize(X_labeled_repr, copy=True)
 
@@ -429,33 +497,40 @@ class UHerding(SingleAnnotatorPoolQueryStrategy):
             X_labeled_repr=X_labeled_repr,
             metric_dict=metric_dict,
         )
-        K_cand = pairwise_kernels(
-            X_cand_repr, metric=self.metric, **metric_dict
-        )
-        if X_labeled_repr is not None and len(X_labeled_repr) > 0:
-            K_cand_labeled = pairwise_kernels(
-                X_cand_repr, X_labeled_repr, metric=self.metric, **metric_dict
+        # `K[i, j]` is the similarity of the sample `i` to cover to the
+        # candidate `j`, and `k_max[i]` its similarity to the closest labeled
+        # or already selected sample.
+        if X_cov_repr is None:
+            X_cov_repr = X_cand_repr
+            K = pairwise_kernels(
+                X_cand_repr, metric=self.metric, **metric_dict
             )
-            k_max = K_cand_labeled.max(axis=1)
         else:
-            k_max = np.zeros(len(X_cand_repr), dtype=float)
+            K = pairwise_kernels(
+                X_cov_repr, X_cand_repr, metric=self.metric, **metric_dict
+            )
+        if X_labeled_repr is not None and len(X_labeled_repr) > 0:
+            K_labeled = pairwise_kernels(
+                X_cov_repr, X_labeled_repr, metric=self.metric, **metric_dict
+            )
+            k_max = K_labeled.max(axis=1)
+        else:
+            k_max = np.zeros(len(X_cov_repr), dtype=float)
 
         # Perform sequential batch selection.
         query_indices_cand = np.empty(batch_size, dtype=int)
         utilities_cand = np.empty((batch_size, len(X_cand_repr)), dtype=float)
-        gains = np.empty_like(
-            K_cand, dtype=np.result_type(unc_cand, K_cand, k_max)
-        )
+        gains = np.empty_like(K, dtype=np.result_type(unc_cov, K, k_max))
         for b in range(batch_size):
-            np.subtract(K_cand, k_max[:, None], out=gains)
+            np.subtract(K, k_max[:, None], out=gains)
             np.maximum(gains, 0.0, out=gains)
-            np.multiply(unc_cand[:, None], gains, out=gains)
+            np.multiply(unc_cov[:, None], gains, out=gains)
             utilities_cand[b] = np.mean(gains, axis=0)
             utilities_cand[b][query_indices_cand[:b]] = np.nan
             query_indices_cand[b] = rand_argmax(
                 utilities_cand[b], random_state=self.random_state_
             )[0]
-            k_max = np.maximum(k_max, K_cand[:, query_indices_cand[b]])
+            k_max = np.maximum(k_max, K[:, query_indices_cand[b]])
 
         # Map queried indices and utilities back to the expected output.
         if mapping is None:

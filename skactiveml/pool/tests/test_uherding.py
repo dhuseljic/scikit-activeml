@@ -269,6 +269,31 @@ class TestUHerding(
         test_cases += [(False, None), (True, None), (1, TypeError)]
         self._test_param("init", "adaptive_sigma", test_cases)
 
+    def test_init_param_coverage_set(self, test_cases=None):
+        test_cases = [] if test_cases is None else test_cases
+        test_cases += [
+            ("candidates", None),
+            ("unlabeled", None),
+            ("labeled", ValueError),
+            (None, TypeError),
+        ]
+        self._test_param("init", "coverage_set", test_cases)
+
+    def test_init_param_max_coverage_samples(self, test_cases=None):
+        test_cases = [] if test_cases is None else test_cases
+        test_cases += [
+            (None, None),
+            (2, None),
+            (0, ValueError),
+            (1.0, TypeError),
+        ]
+        self._test_param(
+            "init",
+            "max_coverage_samples",
+            test_cases,
+            replace_init_params={"coverage_set": "unlabeled"},
+        )
+
     def test_init_param_metric(self, test_cases=None):
         test_cases = [] if test_cases is None else test_cases
         test_cases += [
@@ -444,6 +469,103 @@ class TestUHerding(
         self.assertGreater(
             np.nansum(np.abs(utilities[0] - utilities_max[0])), 0.0
         )
+
+    def test_query_coverage_set(self):
+        rng = np.random.RandomState(0)
+        X = rng.normal(size=(60, 3))
+        y_multilabel = np.full((60, 2), MISSING_LABEL)
+        y_multilabel[:10] = X[:10, :2] > 0
+        single_output = (
+            y_multilabel[:, 0],
+            SklearnClassifier(LogisticRegression(), classes=[0, 1]),
+        )
+        multilabel = (
+            y_multilabel,
+            SklearnClassifier(
+                MultiOutputClassifier(LogisticRegression()),
+                classes=[[0, 1], [0, 1]],
+            ),
+        )
+        unlbld = np.arange(10, 60)
+        candidates = np.arange(10, 25)
+        for y, clf in [single_output, multilabel]:
+            params = {"X": X, "y": y, "clf": clf, "return_utilities": True}
+
+            # With all unlabeled samples as candidates, both sets are equal.
+            expected = UHerding(random_state=0).query(**params, batch_size=3)
+            qs = UHerding(coverage_set="unlabeled", random_state=0)
+            actual = qs.query(**params, batch_size=3)
+            np.testing.assert_array_equal(actual[0], expected[0])
+            np.testing.assert_allclose(actual[1], expected[1])
+
+            # The first utility of a candidate is its coverage of all
+            # unlabeled samples, no matter which others are candidates.
+            for cand in [candidates, X[candidates]]:
+                query_indices, utilities = qs.query(
+                    **params, candidates=cand, batch_size=3
+                )
+                if cand.ndim == 1:
+                    self.assertTrue(np.isin(query_indices, cand).all())
+                    utilities = utilities[:, candidates]
+                np.testing.assert_allclose(
+                    utilities[0], expected[1][0, candidates]
+                )
+            _, utilities_cand = UHerding(random_state=0).query(
+                **params, candidates=candidates
+            )
+            self.assertFalse(
+                np.allclose(utilities[0], utilities_cand[0, candidates])
+            )
+
+            # `max_coverage_samples` has an effect only below the number of
+            # unlabeled samples.
+            for max_samples, is_equal in [(len(unlbld), True), (5, False)]:
+                qs = UHerding(
+                    coverage_set="unlabeled",
+                    max_coverage_samples=max_samples,
+                    random_state=0,
+                )
+                query_indices, utilities = qs.query(
+                    **params, candidates=candidates, batch_size=3
+                )
+                self.assertTrue(np.isin(query_indices, candidates).all())
+                self.assertEqual(
+                    np.allclose(
+                        utilities[0, candidates], expected[1][0, candidates]
+                    ),
+                    is_equal,
+                )
+
+        # Without unlabeled samples, the candidates are covered.
+        params = {
+            "X": X[:10],
+            "y": y_multilabel[:10, 0],
+            "clf": single_output[1],
+            "candidates": X[candidates],
+            "return_utilities": True,
+        }
+        expected = UHerding(random_state=0).query(**params)
+        actual = UHerding(coverage_set="unlabeled", random_state=0).query(
+            **params
+        )
+        np.testing.assert_array_equal(actual[0], expected[0])
+        np.testing.assert_array_equal(actual[1], expected[1])
+
+        # The embeddings of the classifier are used for the samples to cover.
+        clf = ParzenWindowClassifierLogitsEmbedding(
+            classes=[0, 1], random_state=0
+        )
+        params = {"X": X, "y": y_multilabel[:, 0], "clf": clf}
+        predict_proba_dict = {"extra_outputs": ["logits", "emb"]}
+        results = [
+            UHerding(
+                predict_proba_dict=predict_proba_dict,
+                coverage_set=coverage_set,
+                random_state=0,
+            ).query(**params, return_utilities=True)
+            for coverage_set in ["candidates", "unlabeled"]
+        ]
+        np.testing.assert_allclose(results[0][1], results[1][1])
 
     def test_query_with_unobserved_class(self):
         rng = np.random.RandomState(0)
