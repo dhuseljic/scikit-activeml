@@ -61,6 +61,24 @@ class ThreadCheckSampling(RandomSampling):
         )
 
 
+class EmbeddingClassifier(SklearnClassifier):
+    """Classifier whose embeddings differ from `X` and that counts its fits."""
+
+    n_fits = 0
+
+    def fit(self, X, y, sample_weight=None):
+        type(self).n_fits += 1
+        return super().fit(X, y, sample_weight=sample_weight)
+
+    def predict(self, X, return_embeddings=False):
+        y_pred = super().predict(X)
+        return (y_pred, X[:, :3] ** 2) if return_embeddings else y_pred
+
+    def predict_proba(self, X, return_embeddings=False):
+        probas = super().predict_proba(X)
+        return (probas, X[:, :3] ** 2) if return_embeddings else probas
+
+
 class TestRefine(TemplateSingleAnnotatorPoolQueryStrategy, unittest.TestCase):
     def setUp(self):
         X, y = load_breast_cancer(return_X_y=True)
@@ -140,6 +158,31 @@ class TestRefine(TemplateSingleAnnotatorPoolQueryStrategy, unittest.TestCase):
             (RandomSampling(), None),
         ]
         self._test_param("init", "final_strategy", test_cases)
+
+    def test_init_param_clf_embedding_flag_name(self, test_cases=None):
+        test_cases = [] if test_cases is None else test_cases
+        test_cases += [
+            (1, TypeError),
+            (None, None),
+            (False, TypeError),
+            (True, TypeError),
+            ("return_embeddings", None),
+            ({"return_embeddings": True}, None),
+            ({"test": True}, TypeError),
+        ]
+        clf = EmbeddingClassifier(
+            GaussianNB(), classes=[0, 1], missing_label=MISSING_LABEL
+        )
+        self._test_param(
+            "init",
+            "clf_embedding_flag_name",
+            test_cases,
+            replace_init_params={
+                "query_strategies": None,
+                "final_strategy": None,
+            },
+            replace_query_params={"clf": clf},
+        )
 
     def test_init_param_n_rounds(self, test_cases=None):
         test_cases = [] if test_cases is None else test_cases
@@ -381,6 +424,74 @@ class TestRefine(TemplateSingleAnnotatorPoolQueryStrategy, unittest.TestCase):
                 # The passed parameters stay unchanged.
                 self.assertIsNone(qs.query_strategies)
                 self.assertIsNone(qs.final_strategy)
+
+    def test_query_clf_embedding_flag_name(self):
+        def parse(out):
+            return out[0], None, out[1]
+
+        for query_params, target_type, estimator, classes in [
+            (self.query_default_params_clf, "auto", GaussianNB(), [0, 1]),
+            (
+                self.query_default_params_clf_multilabel,
+                "multi-label",
+                MultiOutputClassifier(GaussianNB()),
+                [[0, 1], [0, 1]],
+            ),
+        ]:
+            with self.subTest(target_type=target_type):
+                clf = EmbeddingClassifier(
+                    estimator, classes=classes, missing_label=MISSING_LABEL
+                )
+                query_params = {
+                    **query_params,
+                    "clf": clf,
+                    "batch_size": 2,
+                    "return_utilities": True,
+                }
+
+                # The flag equals passing the default strategies configured
+                # for the embeddings.
+                flag = {"return_embeddings": True}
+                uherding_params = {
+                    "predict_proba_dict": flag,
+                    "predict_proba_parser": parse,
+                    "temperatures": 1.0,
+                }
+                expected = Refine(
+                    query_strategies=[
+                        RandomSampling(target_type=target_type),
+                        UncertaintySampling(method="margin_sampling"),
+                        DropQuery(clf_embedding_flag_name=flag),
+                        UHerding(**uherding_params),
+                    ],
+                    final_strategy=UHerding(
+                        coverage_set="unlabeled",
+                        max_coverage_samples=20000,
+                        **uherding_params,
+                    ),
+                    random_state=0,
+                ).query(**query_params)
+                for name, n_jobs in [
+                    ("return_embeddings", 1),
+                    (flag, 1),
+                    (flag, 2),
+                ]:
+                    EmbeddingClassifier.n_fits = 0
+                    actual = Refine(
+                        clf_embedding_flag_name=name,
+                        n_jobs=n_jobs,
+                        random_state=0,
+                    ).query(**query_params)
+                    np.testing.assert_array_equal(actual[0], expected[0])
+                    np.testing.assert_array_equal(actual[1], expected[1])
+                    # `UHerding` does not refit the classifier.
+                    self.assertEqual(EmbeddingClassifier.n_fits, 1)
+
+                # The embeddings are used instead of `X`.
+                without = Refine(random_state=0).query(**query_params)
+                self.assertFalse(
+                    np.array_equal(without[1], expected[1], equal_nan=True)
+                )
 
     def test_query_n_jobs_threads(self):
         # Without a chosen backend, the CPUs are split among the loky

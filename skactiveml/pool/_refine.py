@@ -65,14 +65,41 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         :class:`~skactiveml.pool.UncertaintySampling` with
         `method='margin_sampling'`, :class:`~skactiveml.pool.DropQuery`, and
         :class:`~skactiveml.pool.UHerding` are used. They require a
-        classifier and use the samples in `X` as representations. To use the
-        embeddings of a neural network, pass strategies configured for it.
+        classifier.
     final_strategy : skactiveml.base.SingleAnnotatorPoolQueryStrategy or \
             None, default=None
         The strategy selecting the batch from the refined candidates. If
         `None`, `UHerding(coverage_set='unlabeled',
         max_coverage_samples=20000)` is used, whose kernel matrix has up to
         20,000 rows and one column per refined candidate.
+    clf_embedding_flag_name : dict or str or None, default=None
+        Flag, which the default strategies pass to the `predict` and
+        `predict_proba` methods for getting the (learned) sample
+        representations. It has no effect on strategies passed as
+        `query_strategies` or `final_strategy`.
+
+        - If `clf_embedding_flag_name is None`, the input samples `X` are
+          used.
+        - If `isinstance(clf_embedding_flag_name, str)`, we call::
+
+            clf.predict_proba(X, **{clf_embedding_flag_name: True})
+
+          and expect `(probas, embeddings)` as output, and accordingly
+          `(y_pred, embeddings)` for `predict`.
+        - If `isinstance(clf_embedding_flag_name, dict)`, we call::
+
+            clf.predict_proba(X, **clf_embedding_flag_name)
+
+          and expect the same outputs. Typical usage with `SkorchClassifier`
+          is `clf_embedding_flag_name={"extra_outputs": "emb"}`.
+
+        If it is set, the default :class:`~skactiveml.pool.UHerding` uses a
+        temperature of 1, because calibrating the temperature would refit
+        `clf` in each of its calls. Each strategy call still computes its
+        predictions and embeddings anew. If `clf` is a large neural network,
+        it is faster to compute the embeddings once and to pass them as `X`
+        together with a classifier trained on them, e.g., the last layer of
+        the network.
     n_rounds : int, default=1
         The number of filtering rounds. If `n_rounds=0`, `final_strategy`
         selects from all candidates.
@@ -124,6 +151,7 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         self,
         query_strategies=None,
         final_strategy=None,
+        clf_embedding_flag_name=None,
         n_rounds=1,
         n_batches=21,
         subsample_ratio=0.4,
@@ -139,6 +167,7 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
         )
         self.query_strategies = query_strategies
         self.final_strategy = final_strategy
+        self.clf_embedding_flag_name = clf_embedding_flag_name
         self.n_rounds = n_rounds
         self.n_batches = n_batches
         self.subsample_ratio = subsample_ratio
@@ -215,6 +244,13 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
             Candidates that were filtered out get the utility `-np.inf`, and
             non-candidates, including the labeled samples, get `np.nan`.
         """
+        check_type(
+            self.clf_embedding_flag_name,
+            "clf_embedding_flag_name",
+            dict,
+            str,
+            type(None),
+        )
         # A two-dimensional `y` is read as multi-label.
         mask_type = "multi-label" if np.ndim(y) == 2 else "single-output"
         query_strategies, final_strategy = self._resolve_strategies(mask_type)
@@ -336,18 +372,33 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
 
         The defaults get their missing label and seed in `_clone_strategy`.
         """
+        # `UHerding` has its own parameters for requesting embeddings.
+        uherding_params = {}
+        if self.clf_embedding_flag_name is not None:
+            predict_proba_dict = self.clf_embedding_flag_name
+            if isinstance(predict_proba_dict, str):
+                predict_proba_dict = {predict_proba_dict: True}
+            uherding_params = {
+                "predict_proba_dict": predict_proba_dict,
+                "predict_proba_parser": _parse_probas_and_embeddings,
+                "temperatures": 1.0,
+            }
         query_strategies = self.query_strategies
         if query_strategies is None:
             query_strategies = [
                 RandomSampling(target_type=target_type),
                 UncertaintySampling(method="margin_sampling"),
-                DropQuery(),
-                UHerding(),
+                DropQuery(
+                    clf_embedding_flag_name=self.clf_embedding_flag_name
+                ),
+                UHerding(**uherding_params),
             ]
         final_strategy = self.final_strategy
         if final_strategy is None:
             final_strategy = UHerding(
-                coverage_set="unlabeled", max_coverage_samples=20000
+                coverage_set="unlabeled",
+                max_coverage_samples=20000,
+                **uherding_params,
             )
         return query_strategies, final_strategy
 
@@ -519,3 +570,13 @@ class Refine(SingleAnnotatorPoolQueryStrategy):
                     f" but must contain `SingleAnnotatorPoolQueryStrategy` "
                     f"objects."
                 )
+
+
+def _parse_probas_and_embeddings(out):
+    """Return `(probas, logits, embeddings)` for `UHerding` without logits.
+
+    `UHerding` reads a second output as logits. This is a module-level
+    function, so that the strategies can be sent to other processes.
+    """
+    probas, embeddings = out
+    return probas, None, embeddings
