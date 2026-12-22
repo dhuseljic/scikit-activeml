@@ -1,0 +1,36 @@
+[
+{
+    "class" : "Refine",
+    "package" : "pool",
+    "method" : "REFINE",
+    "category" : "Hybrid",
+    "template" : "examples/template_pool.py",
+    "tags" : ["pool", "classification", "single-annotator", "multi-label", "diverse-batch"],
+    "example_setup" : {
+      "task" : "classification",
+      "target_type" : "single-output",
+      "annotation_type" : "single-annotator",
+      "selection" : "diverse-batch"
+    },
+    "batch_size" : "1",
+    "title" : "REFINE",
+    "refs" : ["huseljic2026cleaning"],
+    "sequence" : ["title", "text_0", "plot", "refs"],
+    "text_0" : "**Idea:** REFINE combines an ensemble of query strategies in two stages. First, progressive filtering refines the candidates in one or more rounds: in each round, each strategy selects several batches from random subsamples of the current candidates, and the union of these batches forms the refined candidates. Samples that no strategy considers valuable are thus filtered out. Second, UHerding selects the batch from the refined candidates such that it covers the unlabeled samples. REFINE supports the target combinations that all strategies of its ensemble support.",
+    "import_misc" : "from skactiveml.pool import Refine, RandomSampling, UncertaintySampling, DropQuery, UHerding",
+    "init_qs" : [
+      "Refine(",
+      "    query_strategies=[",
+      "        RandomSampling(),",
+      "        UncertaintySampling(method='margin_sampling'),",
+      "        DropQuery(),",
+      "        UHerding(normalize_samples=False),",
+      "    ],",
+      "    final_strategy=UHerding(normalize_samples=False, coverage_set='unlabeled'),",
+      "    n_batches=5,",
+      "    random_state=random_state,",
+      ")"
+    ],
+    "query_params" : "X=X, y=y, clf=clf"
+}
+]

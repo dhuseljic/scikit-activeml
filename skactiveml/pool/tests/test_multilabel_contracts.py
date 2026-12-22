@@ -36,6 +36,7 @@ from skactiveml.pool import (
     ParallelUtilityEstimationWrapper,
     ProbCover,
     RandomSampling,
+    Refine,
     SubSamplingWrapper,
     TypiClust,
     UHerding,
@@ -101,10 +102,11 @@ MULTILABEL_ESTIMATOR_FREE = frozenset(
     }
 )
 
-# Wrappers inheriting their target capabilities from the wrapped strategy.
+# Wrappers inheriting their target capabilities from the wrapped strategies.
 MULTILABEL_DELEGATING_WRAPPERS = frozenset(
     {
         ParallelUtilityEstimationWrapper,
+        Refine,
         SubSamplingWrapper,
     }
 )
@@ -280,6 +282,7 @@ DEFAULT_VOCABULARY_FIXTURE = frozenset(
         "TestParallelUtilityEstimationWrapper",
         "TestProbCover",
         "TestRandomSampling",
+        "TestRefine",
         "TestSubSamplingWrapper",
         "TestTypiClust",
         "TestUncertaintySampling",
